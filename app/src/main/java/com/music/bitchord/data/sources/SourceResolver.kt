@@ -1,218 +1,123 @@
 package com.music.bitchord.data.sources
 
-import android.net.Uri
-import android.util.Log
-import com.music.bitchord.data.TrackLog
-import com.music.bitchord.data.model.Song
-import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.data.settings.AudioQuality
-import com.music.bitchord.data.settings.DownloadQuality
-import com.music.bitchord.playback.StreamContainer
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.withTimeoutOrNull
-
 /**
- * Turns a queued track into an openable stream, using whichever source can
- * best serve it.
+ * The kinds of source this build knows how to talk to.
  *
- * Two things happen here that don't happen in any single [MusicSource]:
+ * Fixed and small on purpose. **[rank] is the order sources are tried** — see
+ * `SourceRegistry.active()`, which sorts on it — so the sources a user added
+ * come first, then the legacy built-in module kind, then JioSaavn, then
+ * SoundCloud. Adding a source means adding a [MusicSource]
+ * implementation and an entry here, which is the point — every protocol the
+ * app speaks is one someone can read in this repo, and a source can't teach
+ * the app a new way to behave after it ships.
  *
- *  1. **The quality question is answered once**, from the connection in hand
- *     and the user's ceiling for it — see [requestForNow], or
- *     [requestForDownload] for the one caller whose answer becomes a file
- *     rather than a stream. Sources are told what to serve; they don't each
- *     re-derive it.
- *
- *  2. **The order is applied.** A track is pinned to the source that produced
- *     it, but a pin is a starting point, not a cage: with lossless on, a
- *     higher-priority source that can serve the same recording bit-exact gets
- *     asked first, and a source that fails gets stepped over rather than
- *     failing the track.
- *
- * Whether another source *has* the same recording is [TrackMatcher]'s question,
- * not this one's. Everything here does with a candidate list is ask that, and
- * everything a source is asked for comes from the same place — so the library,
- * a playlist, radio, search and the home feed all substitute on identical
- * terms, whichever of them a track was queued from.
+ * What varies per *instance* — which index, whose module — is [SourceConfig].
  */
-object SourceResolver {
-
-    private const val TAG = "BitChord"
+enum class SourceKind(
+    val label: String,
+    val detail: String,
+    /** The chips under the name on the sources screen. */
+    val labels: List<String>,
+    /** Whether an instance needs a URL before it can do anything — and so needs an editor. */
+    val needsServer: Boolean,
+    /** Whether this kind can serve bit-exact audio when asked. */
+    val canServeLossless: Boolean,
+    /**
+     * Whether this kind answers quickly enough to be worth asking *before* a
+     * track is played, so its copy can be pinned and cached ahead of time.
+     */
+    val worthPrefetching: Boolean = false,
+    /**
+     * Where this kind sits in the walk, low first.
+     *
+     * Separate from [ordinal] because two kinds share a position: an addon and
+     * a module index are both sources the user added on purpose, and which of
+     * *those* is asked first is theirs to set by dragging — see
+     * [SourceRegistry.reorderAddons][com.music.bitchord.data.sources.SourceRegistry.reorderAddons].
+     */
+    val rank: Int,
+) {
+    /**
+     * An addon server the user pointed at themselves.
+     */
+    ADDON(
+        label = "Addon",
+        detail = "An addon server you host or were given a link to. Searched and streamed over " +
+            "plain HTTP — no code is downloaded or run.",
+        labels = listOf("FLAC", "Lossless", "Hi-Res"),
+        needsServer = true,
+        canServeLossless = true,
+        rank = 0,
+    ),
 
     /**
-     * What to ask a source for, right now, from the connection's ceiling alone
-     * — see [AppSettings.effectiveAudioQuality].
-     *
-     * This only decides the *tier* a source is asked for. Which sources get
-     * asked at all is [SourceRegistry.activeForPlayback]'s question, answered
-     * off the same ceiling: below Lossless the addons are never reached, so a
-     * [StreamRequest.Best] here never lands on one.
+     * A module index the user pointed at themselves.
      */
-    fun requestForNow(): StreamRequest {
-        val ceiling = AppSettings.effectiveAudioQuality
-        // Always the best the sources can do, bounded only by the connection's
-        // own ceiling. There used to be a "Prefer lossless" switch in front of
-        // this and it earned its removal: every source already degrades on its
-        // own terms — a module hands back its best rendition, JioSaavn its
-        // 320kbps AAC, YouTube its Opus — so switching it off asked the module
-        // for a *worse* file than it was holding (`StreamRequest.Best` maps to
-        // the module's `HIGH` tier) while changing nothing about the two lossy
-        // sources. It was a switch whose only real effect was to downgrade the
-        // one source that could do better.
-        return when {
-            ceiling == AudioQuality.LOSSLESS -> StreamRequest.Lossless
-            ceiling.maxKbps == Int.MAX_VALUE -> StreamRequest.Best
-            else -> StreamRequest.Capped(ceiling.maxKbps)
-        }
+    CUSTOM_MODULE(
+        label = "Custom module",
+        detail = "Your own compatible module index. Tried before the built-in one.",
+        labels = listOf("FLAC", "Lossless", "Hi-Res", "Plugins"),
+        needsServer = true,
+        canServeLossless = true,
+        rank = 0,
+    ),
+
+    /**
+     * A URL to a compatible module-index JSON.
+     */
+    MODULE(
+        label = "Module source",
+        detail = "A URL to a compatible module index. Modules are JS plugins that " +
+            "can search and stream from services like Tidal, Qobuz, Apple Music and more.",
+        labels = listOf("FLAC", "Lossless", "Hi-Res", "Plugins"),
+        needsServer = true,
+        canServeLossless = true,
+        rank = 1,
+    ),
+
+    JIOSAAVN(
+        label = "JioSaavn",
+        detail = "Optional JioSaavn streams up to 320kbps AAC/MP4. Catalogue matching can select the wrong song.",
+        labels = listOf("High Quality", "320kbps"),
+        needsServer = false,
+        canServeLossless = false,
+        worthPrefetching = true,
+        rank = 2,
+    ),
+
+    /**
+     * Default built-in SoundCloud source. Cannot be removed — see [SourceRegistry].
+     */
+    SOUNDCLOUD(
+        label = "SoundCloud",
+        detail = "SoundCloud public catalogue via web API. No API key or account required.",
+        labels = listOf("Lossy", "Full catalogue", "Streams"),
+        needsServer = false,
+        canServeLossless = false,
+        worthPrefetching = true,
+        rank = 3,
+    ),
+    ;
+
+    /** Whether this is a source the user configured, rather than one that ships. */
+    val isUserAdded: Boolean get() = rank == USER_ADDED
+
+    companion object {
+        /**
+         * The shared rank of every source the user added. Their order among
+         * themselves is the stored list order, which is what a drag rewrites.
+         */
+        const val USER_ADDED = 0
+
+        /**
+         * Old name for the built-in source. This fork replaced YouTube with
+         * SoundCloud, so any leftover code that still asks for YOUTUBE gets
+         * SoundCloud instead.
+         */
+        val YOUTUBE: SourceKind get() = SourceKind.SOUNDCLOUD
     }
-
-    /**
-     * What to ask a source for on behalf of a file being kept.
-     *
-     * Reads [AppSettings.downloadQuality] and nothing else — not the ceilings,
-     * not the lossless switch. Both of those are about what a *stream* costs on
-     * the connection in hand, and this is the one request whose answer outlives
-     * the connection: it becomes a file.
-     *
-     * That independence is the point. The ceilings used to decide this by
-     * proxy, so downloading on capped mobile data returned a transcode from
-     * YouTube even for someone whose own FLAC server was ranked above it — a
-     * setting about data spend silently deciding what a permanent file was made
-     * of. Data spend on a download is now [AppSettings.wifiOnlyDownloads]'
-     * question, asked once at the point of queueing rather than mixed into
-     * this one.
-     *
-     * @param quality defaults to the setting as it stands, which is what a
-     *   caller with no download in flight wants. A caller that is already
-     *   fetching one passes the value it started with — a lossless search can
-     *   run for twenty seconds (`Downloads.SOURCE_LOOKUP_MS`), which is long
-     *   enough for someone to open Settings and change the answer underneath a
-     *   file that is half written.
-     */
-    fun requestForDownload(
-        quality: DownloadQuality = AppSettings.downloadQuality.value,
-    ): StreamRequest = when {
-        quality.keepsLossless -> StreamRequest.Lossless
-        quality.maxKbps == Int.MAX_VALUE -> StreamRequest.Best
-        else -> StreamRequest.Capped(quality.maxKbps)
-    }
-
-    /**
-     * @param uri a `bitchord://source?...` URI as built by [SourceRegistry.trackUri].
-     * @return the stream, or null when nothing enabled could serve the track.
-     */
-    suspend fun resolve(uri: Uri): SourceStream? {
-        val configId = uri.getQueryParameter("s") ?: return null
-        val trackId = uri.getQueryParameter("t") ?: return null
-        return resolve(
-            configId = configId,
-            trackId = trackId,
-            target = targetIn(uri),
-            pickedMix = uri.getQueryParameter(MIX_PARAM),
-        )
-    }
-
-    /**
-     * `&mix=` on an addon row's playback URI: which mix the row itself was,
-     * [MIX_ATMOS] or [MIX_STEREO] as its search answer tagged it, or [MIX_ANY]
-     * when it said neither.
-     *
-     * Present on every addon row and nothing else. Those reach the queue one
-     * way — picked by hand from the Addons search, then replayed from history
-     * or a playlist — and the marker makes that play strict: the row the
-     * listener chose, never its Atmos sibling, another source's better copy,
-     * or YouTube's Opus. That last covers Automix too, which would otherwise
-     * fetch a YouTube match just to measure the track — see
-     * [isPickedAddonRow]. Absent, nothing changes.
-     */
-    const val MIX_PARAM = "mix"
-    const val MIX_STEREO = "stereo"
-    const val MIX_ATMOS = "atmos"
-    const val MIX_ANY = "any"
-
-    /** Whether [uri] is an addon row played as itself — see [MIX_PARAM]. */
-    fun isPickedAddonRow(uri: Uri): Boolean =
-        uri.authority == "source" && uri.getQueryParameter(MIX_PARAM) != null
-
-    /** The [MIX_PARAM] value for an addon row whose search answer tagged it [sourceQuality]. */
-    fun mixOf(sourceQuality: String?): String = when (sourceQuality) {
-        null -> MIX_ANY
-        ModuleSource.DOLBY -> MIX_ATMOS
-        else -> MIX_STEREO
-    }
-
-    /**
-     * The stream for downloading a source row as itself — a track picked from
-     * the Addons search, or one queued from such a pick — or null when its
-     * source can't serve it now.
-     *
-     * [forDownload] matches a recording by title across every source, which is
-     * the right question for a YouTube track and the wrong one for a row the
-     * listener chose from a particular addon: it could come back as JioSaavn's
-     * copy, or as the Atmos mix of a stereo pick. Same rules as [resolve]'s
-     * pinned play, minus a source whose manifest forbids downloads.
-     */
-    suspend fun forDownloadOfRow(
-        configId: String,
-        trackId: String,
-        sourceQuality: String?,
-        request: StreamRequest = requestForDownload(),
-    ): SourceStream? {
-        val source = SourceRegistry.activeForDownload().firstOrNull { it.configId == configId } ?: return null
-        return attempt(source) {
-            if (source is AddonSource) {
-                source.stream(trackId, request, stereoOnly = mixOf(sourceQuality) == MIX_STEREO)
-            } else {
-                source.stream(trackId, request)
-            }
-        }?.copy(sourceConfigId = source.configId)
-    }
-
-    /**
-     * The recording a playback URI describes, for matching it elsewhere.
-     *
-     * Title, artist and runtime ride in the URI because they are what a
-     * cross-source match is made on, and the resolver runs on ExoPlayer's
-     * loader thread with nothing but a DataSpec in hand — see
-     * [toMediaItem][com.music.bitchord.playback.toMediaItem].
-     */
-    fun targetIn(uri: Uri) = TrackMatcher.Target(
-        title = uri.getQueryParameter("n").orEmpty(),
-        artist = uri.getQueryParameter("a").orEmpty(),
-        durationSec = uri.getQueryParameter("d")?.toIntOrNull(),
-        album = uri.getQueryParameter("l"),
-        isExplicit = uri.getQueryParameter("e")?.let { it == "1" },
-        isVideo = uri.getQueryParameter("m") == "1",
-    )
-
-    /**
-     * @param target is what a cross-source match is made on. Without it the
-     *   only possible behaviour is "the pinned source or nothing", which is
-     *   still a correct outcome — just a worse one.
-     */
-    suspend fun resolve(
-        configId: String,
-        trackId: String,
-        target: TrackMatcher.Target,
-        pickedMix: String? = null,
-    ): SourceStream? {
-        val request = requestForNow()
-        val active = SourceRegistry.activeForPlayback()
-        // A pin identifies where the row originally came from; it does not
-        // override the source switch. Looking the instance up directly used to
-        // reopen disabled JioSaavn/addon tracks already sitting in the queue.
-        // Resolve the pin only from the enabled list so Off means off for both
-        // newly matched tracks and source-backed rows queued earlier.
-        val pinned = active.firstOrNull { it.configId == configId }
-
-        // The upgrade path: with lossless asked for and the pinned source
-        // unable to serve it, anything ranked above it that can is worth
-        // asking first. This is the whole reason the list is ordered — it is
-        // what makes "my own FLAC of this, if I have one, else stream it"
+}
+his, if I have one, else stream it"
         // expressible.
         // A row picked by hand is not up for substitution — see [MIX_PARAM].
         val picked = pickedMix != null && pinned is AddonSource
